@@ -11,6 +11,7 @@ import com.fridgeai.service.CompactService;
 import com.fridgeai.service.MemoryService;
 import com.fridgeai.service.MemoryService.UserMemory;
 import com.fridgeai.service.SystemPromptBuilder;
+import com.github.benmanes.caffeine.cache.Cache;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -20,8 +21,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -46,10 +45,8 @@ public class AgentService {
     @Autowired
     private SystemPromptBuilder promptBuilder;
 
-    private static final int MAX_SESSIONS = 200;
-
-    /** 消息存储：最多保留 200 个会话 */
-    private final Map<String, List<Message>> messageStore = new ConcurrentHashMap<>();
+    @Autowired
+    private Cache<String, List<Message>> sessionMessageCache;
 
     /** 有界线程池：最多 8 个并发 Agent 循环 */
     private final ExecutorService executor = new ThreadPoolExecutor(
@@ -75,15 +72,8 @@ public class AgentService {
                 // 1. 加载用户记忆
                 UserMemory memory = memoryService.loadMemory(userId);
 
-                // 2. 超过上限时清理最旧的会话
-                if (messageStore.size() >= MAX_SESSIONS) {
-                    String oldest = messageStore.keySet().iterator().next();
-                    messageStore.remove(oldest);
-                    log.info("Evicted oldest session: {}", oldest);
-                }
-
-                // 3. 获取或创建消息列表（同步访问，防止竞态条件）
-                List<Message> messages = messageStore.computeIfAbsent(
+                // 2. 从 Caffeine 获取或创建消息列表（自动淘汰 + 线程安全）
+                List<Message> messages = sessionMessageCache.get(
                     sessionId, k -> Collections.synchronizedList(new ArrayList<>()));
                 messages.add(Message.user(userMessage));
 
@@ -114,11 +104,11 @@ public class AgentService {
 
                     // 执行工具调用
                     for (ToolUseBlock toolUse : response.getToolUses()) {
-                        log.info("Executing tool: {}", toolUse.getName());
+                        log.info("Executing tool: {}, toolUseId={}", toolUse.getName(), toolUse.getId());
                         sendSse(emitter, "[调用工具: " + toolUse.getName() + "]\n");
 
                         ToolResult result = toolChain.execute(
-                            toolUse.getName(), context, toolUse.getInput());
+                            toolUse.getName(), toolUse.getId(), context, toolUse.getInput());
 
                         List<com.fridgeai.agent.model.ContentBlock> toolResultBlocks = List.of(
                             com.fridgeai.agent.model.ContentBlock.toolResult(toolUse.getId(), result.getContent()));
@@ -128,7 +118,7 @@ public class AgentService {
 
                 // 6. 对话结束后提取记忆
                 memoryService.extractAndSave(userId, messages);
-                messageStore.put(sessionId, messages);
+                sessionMessageCache.put(sessionId, messages);
                 emitter.complete();
 
             } catch (Exception e) {

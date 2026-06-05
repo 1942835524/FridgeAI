@@ -7,7 +7,6 @@ import com.fridgeai.agent.model.ContentBlock;
 import com.fridgeai.agent.model.Message;
 import com.fridgeai.agent.model.StopReason;
 import com.fridgeai.agent.model.ToolDefinition;
-import com.fridgeai.agent.model.ToolUseBlock;
 import com.fridgeai.common.JsonUtil;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
@@ -17,6 +16,8 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.retry.annotation.Recover;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -28,7 +29,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
- * LLM API 客户端 — 支持 OpenAI 兼容格式（Mimo / DeepSeek / GPT 等）
+ * LLM API 客户端 — 支持 OpenAI 兼容格式
+ * 使用 @Retryable 实现指数退避重试
  */
 @Service
 @Slf4j
@@ -52,50 +54,44 @@ public class ClaudeClient {
         .build();
 
     private static final MediaType JSON_MEDIA_TYPE = MediaType.parse("application/json");
-    private static final int MAX_RETRIES = 3;
 
     /**
-     * 带重试的 LLM 调用
+     * 带 Spring Retry 的 LLM 调用
+     * 429/5xx 自动重试 3 次，指数退避（1s, 2s, 4s）
      */
+    @org.springframework.retry.annotation.Retryable(
+        retryFor = {ClaudeApiException.class},
+        maxAttempts = 3,
+        backoff = @Backoff(delay = 1000, multiplier = 2)
+    )
     public ClaudeResponse chat(String system, List<Message> messages,
                                 List<ToolDefinition> tools) {
-        Exception lastException = null;
-        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-            try {
-                return doChat(system, messages, tools);
-            } catch (ClaudeApiException e) {
-                lastException = e;
-                if (e.getStatusCode() == 429 || e.getStatusCode() >= 500) {
-                    long delay = (long) Math.pow(2, attempt) * 1000;
-                    log.warn("LLM API call failed (attempt {}/{}), retrying in {}ms: {}",
-                        attempt, MAX_RETRIES, delay, e.getMessage());
-                    try { Thread.sleep(delay); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                } else {
-                    throw e; // 4xx 错误不重试
-                }
-            }
-        }
-        throw new ClaudeApiException("LLM API failed after " + MAX_RETRIES + " retries", 0);
+        return doChat(system, messages, tools);
+    }
+
+    /**
+     * 重试耗尽后的降级处理
+     */
+    @Recover
+    public ClaudeResponse chatFallback(ClaudeApiException e, String system,
+                                        List<Message> messages, List<ToolDefinition> tools) {
+        log.error("LLM API failed after retries: {}", e.getMessage());
+        throw new ClaudeApiException("AI 服务暂时不可用，请稍后重试", e.getStatusCode());
     }
 
     private ClaudeResponse doChat(String system, List<Message> messages,
                                 List<ToolDefinition> tools) {
-        // 构建 OpenAI 格式请求体
         Map<String, Object> body = new HashMap<>();
         body.put("model", model);
         body.put("max_tokens", maxTokens);
 
-        // 构建 messages 数组（OpenAI 格式）
         List<Map<String, Object>> msgList = new ArrayList<>();
-        // system message
         msgList.add(Map.of("role", "system", "content", system));
-        // 对话消息
         for (Message msg : messages) {
             msgList.add(msg.toOpenAiFormat());
         }
         body.put("messages", msgList);
 
-        // 工具定义（OpenAI function calling 格式）
         if (tools != null && !tools.isEmpty()) {
             body.put("tools", tools.stream()
                 .map(ToolDefinition::toOpenAiFormat)
@@ -121,6 +117,11 @@ public class ClaudeClient {
                 throw new ClaudeApiException("Rate limited", 429);
             }
 
+            if (response.code() >= 500) {
+                log.error("LLM API server error: {}", response.code());
+                throw new ClaudeApiException("Server error", response.code());
+            }
+
             if (!response.isSuccessful()) {
                 log.error("LLM API error: code={}, body={}", response.code(), responseBody);
                 throw new ClaudeApiException("API error: " + response.code(), response.code());
@@ -135,9 +136,6 @@ public class ClaudeClient {
         }
     }
 
-    /**
-     * 解析 OpenAI 格式响应为内部 ClaudeResponse 格式
-     */
     private ClaudeResponse parseOpenAiResponse(String json) {
         OpenAiResponse oaiResp = JsonUtil.fromJson(json, OpenAiResponse.class);
         if (oaiResp == null || oaiResp.getChoices() == null || oaiResp.getChoices().isEmpty()) {
@@ -152,13 +150,9 @@ public class ClaudeClient {
         result.setModel(oaiResp.getModel());
 
         List<ContentBlock> contentBlocks = new ArrayList<>();
-
-        // 文本内容
         if (msg.getContent() != null && !msg.getContent().isEmpty()) {
             contentBlocks.add(ContentBlock.text(msg.getContent()));
         }
-
-        // 工具调用
         if (msg.getToolCalls() != null && !msg.getToolCalls().isEmpty()) {
             for (OpenAiToolCall tc : msg.getToolCalls()) {
                 Map<String, Object> input = JsonUtil.toMap(tc.getFunction().getArguments());
@@ -167,57 +161,41 @@ public class ClaudeClient {
         }
 
         result.setContent(contentBlocks);
-
-        // 判断停止原因
-        if ("tool_calls".equals(choice.getFinishReason())) {
-            result.setStopReason(StopReason.TOOL_USE);
-        } else {
-            result.setStopReason(StopReason.END_TURN);
-        }
+        result.setStopReason("tool_calls".equals(choice.getFinishReason())
+            ? StopReason.TOOL_USE : StopReason.END_TURN);
 
         return result;
     }
 
-    // ===== OpenAI 响应格式内部类 =====
-
-    @Data
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @Data @JsonIgnoreProperties(ignoreUnknown = true)
     private static class OpenAiResponse {
         private String id;
         private String model;
         private List<OpenAiChoice> choices;
     }
 
-    @Data
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @Data @JsonIgnoreProperties(ignoreUnknown = true)
     private static class OpenAiChoice {
         private int index;
         private OpenAiMessage message;
-
-        @JsonProperty("finish_reason")
-        private String finishReason;
+        @JsonProperty("finish_reason") private String finishReason;
     }
 
-    @Data
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @Data @JsonIgnoreProperties(ignoreUnknown = true)
     private static class OpenAiMessage {
         private String role;
         private String content;
-
-        @JsonProperty("tool_calls")
-        private List<OpenAiToolCall> toolCalls;
+        @JsonProperty("tool_calls") private List<OpenAiToolCall> toolCalls;
     }
 
-    @Data
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @Data @JsonIgnoreProperties(ignoreUnknown = true)
     private static class OpenAiToolCall {
         private String id;
         private String type;
         private OpenAiFunction function;
     }
 
-    @Data
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @Data @JsonIgnoreProperties(ignoreUnknown = true)
     private static class OpenAiFunction {
         private String name;
         private String arguments;
